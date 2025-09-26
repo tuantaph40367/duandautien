@@ -58,10 +58,11 @@
                                     $grandTotal += $itemTotal;
                                     $product = $item->variant->product;
                                     $imgPath = $product->images->first()->path ?? $product->image;
+                                    $stock = $item->variant->stock_quantity ?? null;
                                 @endphp
                                 <tr data-variant-id="{{ $item->variant_id }}">
                                     <td class="text-center">
-                                        <img src="{{ asset('storage/' . $imgPath) }}" width="80" class="img-thumbnail">
+<img src="{{ asset('storage/' . $imgPath) }}" width="80" class="img-thumbnail">
                                     </td>
                                     <td>
                                         <strong>{{ $product->name }}</strong><br>
@@ -72,8 +73,8 @@
                                     <td class="text-end">{{ number_format($price, 0, ',', '.') }}₫</td>
                                     <td class="text-center" style="width:100px">
                                         <input type="number" name="quantities[{{ $item->variant_id }}]"
-                                            value="{{ $qty }}" min="1" class="form-control update-quantity"
-                                            data-variant-id="{{ $item->variant_id }}">
+                                            value="{{ $qty }}" min="1" @if(!is_null($stock)) max="{{ $stock }}" @endif class="form-control update-quantity"
+                                            data-variant-id="{{ $item->variant_id }}" @if(!is_null($stock)) data-stock="{{ $stock }}" @endif>
                                     </td>
 
                                     <td class="text-end item-total">{{ number_format($itemTotal, 0, ',', '.') }}₫</td>
@@ -110,7 +111,7 @@
     </div>
     <script>
         document.addEventListener('DOMContentLoaded', function() {
-            const csrfToken = document.head.querySelector('meta[name="csrf-token"]').content;
+const csrfToken = document.head.querySelector('meta[name="csrf-token"]').content;
             const toastEl = document.getElementById('cartToast');
             const toastBody = document.getElementById('cartToastBody');
             const bsToast = new bootstrap.Toast(toastEl, {
@@ -118,7 +119,55 @@
                 autohide: true
             });
 
-            const updateCart = (inputEl, quantity) => {
+            // Helper: show toast with type (error|info|success)
+            const showToast = (message, type = 'info') => {
+                // reset bg classes
+                toastEl.classList.remove('bg-danger', 'bg-info', 'bg-success');
+                const typeClass = type === 'error' ? 'bg-danger' : (type === 'success' ? 'bg-success' : 'bg-info');
+                toastEl.classList.add(typeClass, 'text-white');
+                toastBody.textContent = message;
+                bsToast.show();
+            };
+
+            // Toast cooldown to avoid spamming
+            let lastToastTime = 0;
+            const toastCooldownMs = 1200;
+            const showToastWithCooldown = (message, type = 'info') => {
+                const now = Date.now();
+                if (now - lastToastTime > toastCooldownMs) {
+                    lastToastTime = now;
+                    showToast(message, type);
+                }
+            };
+
+            // Debounce helper
+            const debounce = (fn, delay = 400) => {
+                let t;
+                return function(...args) {
+                    clearTimeout(t);
+                    t = setTimeout(() => fn.apply(this, args), delay);
+                }
+            };
+
+            // Normalize and clamp quantity to [1, stock]
+            const normalizeAndClamp = (inputEl) => {
+                const maxStock = parseInt(inputEl.dataset.stock, 10);
+                const prev = inputEl.value;
+                let quantity = parseInt(inputEl.value, 10);
+                let wasClamped = false;
+                if (isNaN(quantity) || quantity < 1) {
+                    quantity = 1;
+                    wasClamped = true;
+                }
+                if (!isNaN(maxStock) && quantity > maxStock) {
+                    quantity = maxStock;
+                    wasClamped = true;
+                }
+                inputEl.value = quantity;
+                return { quantity, wasClamped, maxStock };
+            };
+
+            const updateCart = (inputEl, quantity, options = {}) => {
                 const variantId = inputEl.dataset.variantId;
 
                 fetch('/cart/update-item', {
@@ -132,10 +181,15 @@
                             quantity: quantity
                         })
                     })
-                    .then(res => res.json())
+.then(res => res.json())
                     .then(data => {
                         const row = inputEl.closest('tr');
-                        inputEl.value = data.allowed_quantity ?? quantity;
+                        const serverAllowed = (typeof data.allowed_quantity !== 'undefined') ? parseInt(data.allowed_quantity, 10) : null;
+                        if (serverAllowed !== null) {
+                            inputEl.value = serverAllowed;
+                        } else {
+                            inputEl.value = quantity;
+                        }
 
                         // Cập nhật lại UI trong bảng
                         row.querySelector('.item-total').textContent = data.item_total;
@@ -154,9 +208,21 @@
                             }
                         }
 
-                        if (!data.success) {
-                            toastBody.textContent = data.message;
-                            bsToast.show();
+                        // Thông báo lỗi từ server
+                        if (data && data.success === false) {
+                            showToast(data.message || 'Cập nhật giỏ hàng thất bại.', 'error');
+                        }
+
+                        // Thông báo khi số lượng đã bị điều chỉnh về tồn kho hiện tại
+                        const requestedQty = quantity;
+                        const adjustedQty = serverAllowed !== null ? serverAllowed : requestedQty;
+                        // Case 1: Server adjusted
+                        if (serverAllowed !== null && serverAllowed < requestedQty) {
+                            showToast(`Số lượng đã được điều chỉnh về ${serverAllowed} do tồn kho hiện tại chỉ còn ${serverAllowed}.`, 'info');
+                        }
+                        // Case 2: Client-side clamp (when we detected it earlier)
+                        else if (options && options.clamped && options.maxStock) {
+                            showToast(`Số lượng đã được điều chỉnh về ${options.maxStock} do tồn kho hiện tại chỉ còn ${options.maxStock}.`, 'info');
                         }
                     })
                     .catch(err => {
@@ -164,11 +230,76 @@
                     });
             };
 
-            document.querySelectorAll('.update-quantity').forEach(input => {
-                input.addEventListener('change', function() {
-                    const quantity = parseInt(this.value, 10) || 1;
-                    updateCart(this, quantity);
+            const formEl = document.querySelector('form[action="{{ route('cart.updateAll') }}"]') || document.querySelector('form');
+            if (formEl) {
+// Prevent Enter key from submitting the form when focused on quantity inputs
+                formEl.addEventListener('keydown', function(e) {
+                    if (e.key === 'Enter' && e.target && e.target.classList && e.target.classList.contains('update-quantity')) {
+                        e.preventDefault();
+                    }
                 });
+
+                // Notify when clicking spinner arrows while at max
+                document.querySelectorAll('.update-quantity').forEach(input => {
+                    input.addEventListener('click', function() {
+                        const maxStock = parseInt(this.dataset.stock, 10);
+                        const current = parseInt(this.value, 10);
+                        if (!isNaN(maxStock) && !isNaN(current) && current >= maxStock) {
+                            showToastWithCooldown(`Bạn đã đạt số lượng tối đa. Tồn kho hiện tại chỉ còn ${maxStock}.`, 'info');
+                        }
+                    });
+                });
+            }
+
+            document.querySelectorAll('.update-quantity').forEach(input => {
+                // Change (fires on blur/commit)
+                input.addEventListener('change', function() {
+                    const result = normalizeAndClamp(this);
+                    updateCart(this, result.quantity, { clamped: result.wasClamped, maxStock: result.maxStock });
+                });
+
+                // Recalculate and update on input (debounced)
+                input.addEventListener('input', debounce(function() {
+                    const result = normalizeAndClamp(this);
+                    updateCart(this, result.quantity, { clamped: result.wasClamped, maxStock: result.maxStock });
+                }, 500));
+
+                // Ensure update on blur
+                input.addEventListener('blur', function() {
+                    const result = normalizeAndClamp(this);
+                    updateCart(this, result.quantity, { clamped: result.wasClamped, maxStock: result.maxStock });
+                });
+
+                // Handle Enter to force update without form submit
+                input.addEventListener('keydown', function(e) {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const result = normalizeAndClamp(this);
+                        updateCart(this, result.quantity, { clamped: result.wasClamped, maxStock: result.maxStock });
+                    }
+
+                    // Notify when trying to go above max using keyboard
+                    if (e.key === 'ArrowUp' || e.key === 'PageUp') {
+                        const maxStock = parseInt(this.dataset.stock, 10);
+                        const current = parseInt(this.value, 10);
+                        if (!isNaN(maxStock) && !isNaN(current) && current >= maxStock) {
+                            e.preventDefault();
+showToastWithCooldown(`Bạn đã đạt số lượng tối đa. Tồn kho hiện tại chỉ còn ${maxStock}.`, 'info');
+                        }
+                    }
+                });
+
+                // Notify when trying to go above max using mouse wheel while focused
+                input.addEventListener('wheel', function(e) {
+                    if (document.activeElement === this && e.deltaY < 0) { // scroll up increases value
+                        const maxStock = parseInt(this.dataset.stock, 10);
+                        const current = parseInt(this.value, 10);
+                        if (!isNaN(maxStock) && !isNaN(current) && current >= maxStock) {
+                            e.preventDefault();
+                            showToastWithCooldown(`Bạn đã đạt số lượng tối đa. Tồn kho hiện tại chỉ còn ${maxStock}.`, 'info');
+                        }
+                    }
+                }, { passive: false });
             });
         });
 
@@ -225,6 +356,6 @@
 
 
 @section('footer')
-    @include('client.layouts.partials.footer')
+@include('client.layouts.partials.footer')
 @endsection
 @endsection

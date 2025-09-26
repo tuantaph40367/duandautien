@@ -1110,7 +1110,7 @@
             const discountAmountSpan = document.getElementById('order-discount-amount');
             if (result.discount_amount && result.discount_amount > 0) {
                 if (discountRow) discountRow.style.display = 'flex';
-                if (discountLabel) discountLabel.textContent = 'Direct Discount';
+                if (discountLabel) discountLabel.textContent = 'Giảm giá trực tiếp';
                 if (discountAmountSpan) discountAmountSpan.textContent = '-' + formatCurrency(result.discount_amount);
             } else {
                 if (discountRow) discountRow.style.display = 'none';
